@@ -38,6 +38,34 @@ def read_register(file_bytes: bytes) -> pd.DataFrame:
     return df
 
 
+def parse_dates_safe(series: pd.Series) -> pd.Series:
+    """ISO (YYYY-MM-DD) aur Indian (DD/MM/YYYY) dono date formats ko bina month/day swap kiye parse karta hai."""
+    s = series.astype(str).str.strip()
+    iso_mask = s.str.match(r"^\d{4}-\d{2}-\d{2}", na=False)
+    res = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if iso_mask.any():
+        res.loc[iso_mask] = pd.to_datetime(s.loc[iso_mask], errors="coerce")
+    if (~iso_mask).any():
+        res.loc[~iso_mask] = pd.to_datetime(s.loc[~iso_mask], dayfirst=True, errors="coerce")
+    return res
+
+
+def normalize_party_name(name: str) -> str:
+    if pd.isna(name):
+        return ""
+    return re.sub(r"\s+", " ", str(name).strip().upper())
+
+
+def normalize_bill_token(tok: str) -> str:
+    tok = str(tok).strip().upper()
+    if not tok or tok == "NAN":
+        return ""
+    if "-" in tok:
+        p1, p2 = tok.split("-", 1)
+        return f"{p1.strip()}-{p2.strip().lstrip('0') or '0'}"
+    return tok.lstrip("0") or "0"
+
+
 def normalize_bill_key(doc_type: str, number: str) -> str:
     t = str(doc_type).strip().upper() if pd.notna(doc_type) else ""
     n = str(number).strip().upper() if pd.notna(number) else ""
@@ -47,15 +75,37 @@ def normalize_bill_key(doc_type: str, number: str) -> str:
     return f"{t}-{n_clean}"
 
 
-def extract_paid_bills_from_ledger(ml_df: pd.DataFrame) -> set:
-    paid_keys = set()
+def extract_paid_bills_from_ledger(ml_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Multi Ledger ke ICICI rows se Party-wise + Date-wise paid Bill No(s) nikalta hai,
+    taaki Financial Year reset hone par ya doosri party ke same Bill No. se collision na ho.
+    """
+    empty_df = pd.DataFrame(columns=["Party_Norm", "Paid_Key", "Payment_Date"])
     if ml_df is None or ml_df.empty:
-        return paid_keys
+        return empty_df
     if "Particulars" not in ml_df.columns or "Narration" not in ml_df.columns:
-        return paid_keys
+        return empty_df
 
-    icici_mask = ml_df["Particulars"].astype(str).str.contains("ICICI", case=False, na=False)
-    for narr in ml_df.loc[icici_mask, "Narration"].dropna():
+    df = ml_df.copy()
+    is_hdr = (
+        df["Type"].notna()
+        & (df["Type"].astype(str).str.strip() != "")
+        & df["Prefix"].isna()
+        & df["Serial"].isna()
+        & df["Date"].isna()
+        & df["Particulars"].isna()
+    )
+    df["_Party_Raw"] = df["Type"].where(is_hdr).ffill().fillna("").astype(str).str.strip()
+    df["_Party_Norm"] = df["_Party_Raw"].apply(normalize_party_name)
+    df["_Pay_Date"] = parse_dates_safe(df["Date"]) if "Date" in df.columns else pd.NaT
+
+    icici_mask = df["Particulars"].astype(str).str.contains("ICICI", case=False, na=False)
+    icici_rows = df.loc[icici_mask, ["_Party_Norm", "_Pay_Date", "Narration"]]
+
+    records = []
+    for p_norm, pay_dt, narr in icici_rows.itertuples(index=False, name=None):
+        if pd.isna(narr):
+            continue
         clean = str(narr).replace("_x000D_", " ").replace("\r", " ").replace("\n", " ")
         match = re.search(r"Bill\s*No\(s\)\s*:\s*(.*)", clean, re.IGNORECASE)
         if not match:
@@ -63,11 +113,34 @@ def extract_paid_bills_from_ledger(ml_df: pd.DataFrame) -> set:
         raw_part = match.group(1)
         tokens = [tok.strip().upper() for tok in re.split(r"[,;\s]+", raw_part) if tok.strip()]
         for tok in tokens:
-            paid_keys.add(tok)
-            if "-" in tok:
-                p1, p2 = tok.split("-", 1)
-                paid_keys.add(f"{p1}-{p2.lstrip('0') or '0'}")
-    return paid_keys
+            norm_k = normalize_bill_token(tok)
+            if norm_k:
+                records.append({
+                    "Party_Norm": p_norm,
+                    "Paid_Key": norm_k,
+                    "Payment_Date": pay_dt,
+                })
+
+    if not records:
+        return empty_df
+    res = pd.DataFrame(records).drop_duplicates().reset_index(drop=True)
+    return res
+
+
+def merge_paid_bills(old_df: pd.DataFrame | None, new_df: pd.DataFrame | None) -> pd.DataFrame:
+    empty_df = pd.DataFrame(columns=["Party_Norm", "Paid_Key", "Payment_Date"])
+    frames = [d for d in [old_df, new_df] if d is not None and not d.empty]
+    if not frames:
+        return empty_df
+    combined = pd.concat(frames, ignore_index=True)
+    for col in ["Party_Norm", "Paid_Key", "Payment_Date"]:
+        if col not in combined.columns:
+            combined[col] = "" if col != "Payment_Date" else pd.NaT
+    combined["Party_Norm"] = combined["Party_Norm"].fillna("").astype(str).apply(normalize_party_name)
+    combined["Paid_Key"] = combined["Paid_Key"].fillna("").astype(str).apply(normalize_bill_token)
+    combined["Payment_Date"] = parse_dates_safe(combined["Payment_Date"])
+    combined = combined[combined["Paid_Key"] != ""].drop_duplicates().reset_index(drop=True)
+    return combined
 
 
 def extract_parent_party(party_name: str) -> str:
@@ -147,7 +220,7 @@ def extract_payment_references(ml_df: pd.DataFrame) -> pd.DataFrame:
     if pay_df.empty:
         return pd.DataFrame()
 
-    pay_df["Payment Date"] = pd.to_datetime(pay_df["Date"], errors="coerce")
+    pay_df["Payment Date"] = parse_dates_safe(pay_df["Date"])
     pay_df["Financial Year"] = pay_df["Payment Date"].apply(get_financial_year)
     pay_df["Chq.No. / Payment Ref"] = pay_df["Chq.No."].astype(str).str.strip()
     pay_df["Party Group"] = pay_df["Party Name (Branch)"].apply(extract_parent_party)
@@ -198,7 +271,7 @@ def finalize_payment_references(pay_df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     df = pay_df.copy()
-    df["Payment Date"] = pd.to_datetime(df["Payment Date"], errors="coerce")
+    df["Payment Date"] = parse_dates_safe(df["Payment Date"])
     df["Entry Bills Count"] = pd.to_numeric(df["Entry Bills Count"], errors="coerce").fillna(0).astype(int)
     df["Entry Amount"] = pd.to_numeric(df["Entry Amount"], errors="coerce").fillna(0.0)
     df = df.drop(columns=["Total Bills Under Ref", "Total Ref Amount"], errors="ignore")
@@ -255,7 +328,7 @@ def merge_payment_references(old_df: pd.DataFrame | None, new_df: pd.DataFrame |
         return finalize_payment_references(old_df)
 
     combined = pd.concat([old_df, new_df], ignore_index=True)
-    combined["Payment Date"] = pd.to_datetime(combined["Payment Date"], errors="coerce")
+    combined["Payment Date"] = parse_dates_safe(combined["Payment Date"])
     dedup_cols = [
         c for c in ["Payment Date", "Chq.No. / Payment Ref", "Party Name (Branch)", "Voucher Type", "Voucher Serial", "Bill No(s)"]
         if c in combined.columns
@@ -276,8 +349,11 @@ def merge_registers(old_df: pd.DataFrame | None, new_df: pd.DataFrame | None) ->
         temp["_grp"] = has_party.cumsum()
         hdrs = temp[has_party].copy()
         prefix_col = hdrs["Prefix"].fillna("").str.strip().str.upper() if "Prefix" in hdrs.columns else ""
+        party_col = hdrs["Party Name"].fillna("").astype(str).apply(normalize_party_name)
         hdrs["_inv_uid"] = (
-            hdrs["Type"].fillna("").str.strip().str.upper()
+            party_col
+            + "|"
+            + hdrs["Type"].fillna("").str.strip().str.upper()
             + "|"
             + prefix_col
             + "|"
@@ -300,30 +376,40 @@ def merge_registers(old_df: pd.DataFrame | None, new_df: pd.DataFrame | None) ->
     return merged
 
 
-def read_master_backup(backup_bytes: bytes) -> tuple[pd.DataFrame, pd.DataFrame, set, pd.DataFrame]:
+def read_master_backup(backup_bytes: bytes) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, bool]:
     xls = pd.ExcelFile(io.BytesIO(backup_bytes))
     sales_raw = pd.read_excel(xls, sheet_name="Sales_Raw", dtype=str) if "Sales_Raw" in xls.sheet_names else pd.DataFrame()
     purchase_raw = pd.read_excel(xls, sheet_name="Purchase_Raw", dtype=str) if "Purchase_Raw" in xls.sheet_names else pd.DataFrame()
     pay_ref_raw = pd.read_excel(xls, sheet_name="Payment_Ref_Raw") if "Payment_Ref_Raw" in xls.sheet_names else pd.DataFrame()
-    paid_keys = set()
+
+    legacy_backup = False
+    paid_df = pd.DataFrame(columns=["Party_Norm", "Paid_Key", "Payment_Date"])
     if "Paid_Bills" in xls.sheet_names:
         pb_df = pd.read_excel(xls, sheet_name="Paid_Bills", dtype=str)
-        if "Paid_Key" in pb_df.columns:
-            paid_keys = set(pb_df["Paid_Key"].dropna().astype(str).str.strip().str.upper())
-    return sales_raw, purchase_raw, paid_keys, pay_ref_raw
+        if {"Party_Norm", "Paid_Key", "Payment_Date"}.issubset(pb_df.columns):
+            paid_df = merge_paid_bills(pb_df, None)
+        elif "Paid_Key" in pb_df.columns:
+            legacy_backup = True
+            pb_df["Party_Norm"] = ""
+            pb_df["Payment_Date"] = pd.NaT
+            paid_df = merge_paid_bills(pb_df[["Party_Norm", "Paid_Key", "Payment_Date"]], None)
+    return sales_raw, purchase_raw, paid_df, pay_ref_raw, legacy_backup
 
 
 def build_master_backup_bytes(
     sales_raw: pd.DataFrame,
     purchase_raw: pd.DataFrame,
-    paid_keys: set,
+    paid_df: pd.DataFrame,
     pay_ref_df: pd.DataFrame,
 ) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         sales_raw.to_excel(writer, sheet_name="Sales_Raw", index=False)
         purchase_raw.to_excel(writer, sheet_name="Purchase_Raw", index=False)
-        pd.DataFrame({"Paid_Key": sorted(paid_keys)}).to_excel(writer, sheet_name="Paid_Bills", index=False)
+        pb_export = paid_df.copy() if paid_df is not None else pd.DataFrame(columns=["Party_Norm", "Paid_Key", "Payment_Date"])
+        if not pb_export.empty and "Payment_Date" in pb_export.columns:
+            pb_export["Payment_Date"] = pd.to_datetime(pb_export["Payment_Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        pb_export.to_excel(writer, sheet_name="Paid_Bills", index=False)
         if pay_ref_df is not None and not pay_ref_df.empty:
             pay_ref_df.to_excel(writer, sheet_name="Payment_Ref_Raw", index=False)
     buf.seek(0)
@@ -332,7 +418,7 @@ def build_master_backup_bytes(
 
 def process_register_outstanding(
     reg_df: pd.DataFrame,
-    paid_keys: set,
+    paid_df: pd.DataFrame,
     as_on_date: date,
     is_purchase: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -353,26 +439,90 @@ def process_register_outstanding(
         + "-"
         + inv_headers["Serial"].fillna("").str.strip()
     )
+    inv_headers["_Party_Norm"] = inv_headers[party_col].apply(normalize_party_name)
 
-    key_serial = [
+    date_col = "Bill.Date" if (is_purchase and "Bill.Date" in inv_headers.columns) else "Doc.Date"
+    inv_headers["Invoice Date"] = parse_dates_safe(inv_headers[date_col])
+
+    inv_headers["_Key_Serial"] = [
         normalize_bill_key(t, s)
         for t, s in zip(inv_headers["Type"].fillna(""), inv_headers["Serial"].fillna(""))
     ]
-
     if is_purchase and "Bill.No" in inv_headers.columns:
-        key_billno = [
+        inv_headers["_Key_BillNo"] = [
             normalize_bill_key(t, b)
             for t, b in zip(inv_headers["Type"].fillna(""), inv_headers["Bill.No"].fillna(""))
         ]
-        is_paid = [(ks in paid_keys) or (kb in paid_keys) for ks, kb in zip(key_serial, key_billno)]
     else:
-        is_paid = [(ks in paid_keys) for ks in key_serial]
+        inv_headers["_Key_BillNo"] = ""
 
-    inv_headers["Payment Status"] = ["Paid" if p else "Outstanding" for p in is_paid]
+    # Build Party-wise + Date-wise paid lookup map
+    party_paid_map: dict[tuple[str, str], list] = {}
+    legacy_global_keys: set[str] = set()
+    if paid_df is not None and not paid_df.empty:
+        for p_norm, p_key, p_dt in paid_df[["Party_Norm", "Paid_Key", "Payment_Date"]].itertuples(index=False, name=None):
+            if p_norm:
+                party_paid_map.setdefault((p_norm, p_key), []).append(p_dt)
+            else:
+                legacy_global_keys.add(p_key)
+        for k in party_paid_map:
+            valid_dts = sorted([d for d in party_paid_map[k] if pd.notna(d)])
+            has_nat = any(pd.isna(d) for d in party_paid_map[k])
+            party_paid_map[k] = valid_dts + ([pd.NaT] if has_nat else [])
+
+    # Count how many times each (Party, Key) appears (e.g. same party getting same Bill No in 2 different FYs)
+    serial_counts = inv_headers.groupby(["_Party_Norm", "_Key_Serial"]).size().to_dict()
+    billno_counts = (
+        inv_headers.groupby(["_Party_Norm", "_Key_BillNo"]).size().to_dict()
+        if is_purchase
+        else {}
+    )
+    consumed_payments: dict[tuple[str, str], set[int]] = {}
+
+    # Match oldest invoices first (FIFO) so a single payment can never settle two different years' bills
+    inv_order = inv_headers.sort_values(by=["Invoice Date", "_Invoice_Group"], ascending=[True, True]).index
+    paid_status_by_idx: dict[int, bool] = {}
+
+    for idx in inv_order:
+        p_norm = inv_headers.at[idx, "_Party_Norm"]
+        inv_dt = inv_headers.at[idx, "Invoice Date"]
+        ks = inv_headers.at[idx, "_Key_Serial"]
+        kb = inv_headers.at[idx, "_Key_BillNo"]
+
+        candidate_keys = [k for k in [ks, kb] if k]
+        matched = False
+
+        for k in candidate_keys:
+            pk = (p_norm, k)
+            pay_dates = party_paid_map.get(pk, [])
+            if pay_dates:
+                is_multi_fy_dup = (
+                    serial_counts.get(pk, 0) > 1
+                    or (is_purchase and billno_counts.get(pk, 0) > 1)
+                )
+                used_set = consumed_payments.get(pk, set())
+                for p_i, pd_dt in enumerate(pay_dates):
+                    if is_multi_fy_dup and p_i in used_set:
+                        continue
+                    if pd.isna(inv_dt) or pd.isna(pd_dt) or pd_dt >= (inv_dt - pd.Timedelta(days=30)):
+                        matched = True
+                        if is_multi_fy_dup:
+                            consumed_payments.setdefault(pk, set()).add(p_i)
+                        break
+            elif k in legacy_global_keys:
+                matched = True
+
+            if matched:
+                break
+
+        paid_status_by_idx[idx] = matched
+
+    inv_headers["Payment Status"] = [
+        "Paid" if paid_status_by_idx.get(i, False) else "Outstanding"
+        for i in inv_headers.index
+    ]
     out_df = inv_headers[inv_headers["Payment Status"] == "Outstanding"].copy()
 
-    date_col = "Bill.Date" if (is_purchase and "Bill.Date" in out_df.columns) else "Doc.Date"
-    out_df["Invoice Date"] = pd.to_datetime(out_df[date_col], errors="coerce")
     out_df["Financial Year"] = out_df["Invoice Date"].apply(get_financial_year)
     out_df["Invoice Value"] = pd.to_numeric(out_df.get("Invoice Value", 0), errors="coerce").fillna(0.0)
 
@@ -1161,7 +1311,7 @@ def render_outstanding_tab(df: pd.DataFrame, key_prefix: str, label: str, last_f
             "🔍 Quick Search (Party / Branch / Bill No)",
             value="",
             key=f"{key_prefix}_search",
-            placeholder="e.g. Cipla, Goa, ISS-0145...",
+            placeholder="e.g. Cipla, Goa, ISS-0633...",
         ).strip()
 
         all_groups = sorted(df["Party Group"].dropna().unique().tolist())
@@ -1460,26 +1610,39 @@ if not backup_file and not (ml_file and pur_file and sal_file):
 last_fy = get_last_financial_year(as_on_date)
 
 with st.spinner("Data merge ho raha hai aur 6-Sheet Excel Dashboard + Master Backup generate ho rahe hain..."):
-    old_sales, old_purchase, old_paid, old_pay_ref = (pd.DataFrame(), pd.DataFrame(), set(), pd.DataFrame())
+    old_sales, old_purchase, old_paid_df, old_pay_ref, is_legacy_bk = (
+        pd.DataFrame(),
+        pd.DataFrame(),
+        pd.DataFrame(columns=["Party_Norm", "Paid_Key", "Payment_Date"]),
+        pd.DataFrame(),
+        False,
+    )
     if backup_file:
-        old_sales, old_purchase, old_paid, old_pay_ref = read_master_backup(backup_file.getvalue())
+        old_sales, old_purchase, old_paid_df, old_pay_ref, is_legacy_bk = read_master_backup(backup_file.getvalue())
+
+    if is_legacy_bk and not ml_file:
+        st.warning(
+            "⚠️ Yeh purane format ka Master Backup hai (bina Party & Payment Date ke). "
+            "100% accurate FY-wise matching ke liye ek baar apni full Multi Ledger file upload karke naya Master Backup download kar lein."
+        )
 
     ml_df = read_register(ml_file.getvalue()) if ml_file else pd.DataFrame()
-    new_paid = extract_paid_bills_from_ledger(ml_df)
+    new_paid_df = extract_paid_bills_from_ledger(ml_df)
     new_pay_ref = extract_payment_references(ml_df)
     new_pur = read_register(pur_file.getvalue()) if pur_file else pd.DataFrame()
     new_sal = read_register(sal_file.getvalue()) if sal_file else pd.DataFrame()
 
-    combined_paid = old_paid | new_paid
+    # If upgrading from legacy backup with fresh Multi Ledger, prefer clean Party+Date records
+    combined_paid_df = new_paid_df if (is_legacy_bk and ml_file) else merge_paid_bills(old_paid_df, new_paid_df)
     combined_sales = merge_registers(old_sales, new_sal)
     combined_purchase = merge_registers(old_purchase, new_pur)
     combined_pay_ref = merge_payment_references(old_pay_ref, new_pay_ref)
 
-    sales_main, sales_out = process_register_outstanding(combined_sales, combined_paid, as_on_date, is_purchase=False)
-    purchase_main, purchase_out = process_register_outstanding(combined_purchase, combined_paid, as_on_date, is_purchase=True)
+    sales_main, sales_out = process_register_outstanding(combined_sales, combined_paid_df, as_on_date, is_purchase=False)
+    purchase_main, purchase_out = process_register_outstanding(combined_purchase, combined_paid_df, as_on_date, is_purchase=True)
 
     excel_bytes = build_excel_workbook(sales_main, purchase_main, sales_out, purchase_out, combined_pay_ref, last_fy)
-    backup_bytes = build_master_backup_bytes(sales_main, purchase_main, combined_paid, combined_pay_ref)
+    backup_bytes = build_master_backup_bytes(sales_main, purchase_main, combined_paid_df, combined_pay_ref)
 
 d1, d2 = st.columns(2)
 with d1:
